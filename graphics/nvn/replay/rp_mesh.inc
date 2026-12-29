@@ -6,11 +6,13 @@
 //   全部派发在通道外，所以每笔会先收一次通道。网格组数只有 GPU 知道：交换缓冲按上几帧同一对程序见过的最大组数留余量开，装不下的组不画并记账。
 enum { MX_PAIRS = 256, MX_RING = 32, MX_SLOT = 128, MX_FIRST_MESH = 256, MX_FIRST_TASK = 256, MX_WORKERS = 2 };   // 一条大的编译要 0.7–1 GB 内存
 #define MX_CHUNK (16ull << 20)
+enum { MX_POOL = 32, MX_SPARE = 8 };   // 等 GPU 用完再用的块最多记多少；已经用完的最多留多少
 #define MX_WINDOW_NS 5000000000ull
 struct mx_pair { uint32_t at, back, mesh, task, mesh0, task0; uint64_t t0; };   // at：读回区的第几格；mesh / task：这一窗（MX_WINDOW_NS）见过的最大组数，mesh0 / task0：上一窗的
 static struct {
     nvn_gpu_pipe sched, expand; int bad;
-    nvn_gpu_buf chunk; uint64_t used, size;   // 交换缓冲从整块里切；用满就换一块，旧的等 GPU 用完由后端放掉
+    nvn_gpu_buf chunk; uint64_t used, size;   // 交换缓冲从整块里切；用满就换一块
+    struct { nvn_gpu_buf b; uint64_t fence; } old[MX_POOL]; uint32_t nold;   // 换下来的块，先换的在前：GPU 做完 fence 就能再用
     nvn_gpu_buf back; uint32_t npair; nvn_hmap pairs;
     uint64_t draws, bytes, cut, trunc, guard, wait;
 } g_mxr = {.pairs = {.klen = 16}};
@@ -96,6 +98,7 @@ static nvn_gpu_rc mx_pipe(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe *out, nvn_gp
 static void mesh_reset(void) {   // 管线归后端缓存；缓冲是自己的
     mx_workers_stop();
     if (g_mxr.chunk) nvn_gpu_buf_release(g_mxr.chunk, NULL, NULL);
+    for (uint32_t i = 0; i < g_mxr.nold; i++) nvn_gpu_buf_release(g_mxr.old[i].b, NULL, NULL);
     if (g_mxr.back) nvn_gpu_buf_release(g_mxr.back, NULL, NULL);
     nvn_hm_clear(&g_mxr.pairs, free); free(g_mxr.pairs.slots);
     memset(&g_mxr, 0, sizeof g_mxr); nvn_hm_init(&g_mxr.pairs, 16);
@@ -131,16 +134,38 @@ static int mx_open(const void *rec) {
     g_mxr.bad = 1;
     return 0;
 }
+static nvn_gpu_buf mx_old_pop(void) {
+    const nvn_gpu_buf b = g_mxr.old[0].b;
+    memmove(g_mxr.old, g_mxr.old + 1, --g_mxr.nold * sizeof *g_mxr.old);
+    return b;
+}
+// 换一块：手上这块记下本次提交的栅栏值，从 GPU 已经用完的旧块里取一块，没有才新建。
+// 每帧要几十 MB，每次都新申请时系统要给每一页清零，占回放线程约两成。内容不用清：抬头整份写，各组的片由着色器自己先清零
+static int mx_chunk_next(uint64_t size, nvn_gpu_err *err, nvn_gpu_rc *rc) {
+    if (g_mxr.chunk) {
+        if (g_mxr.size != MX_CHUNK) nvn_gpu_buf_release(g_mxr.chunk, NULL, NULL);
+        else {
+            if (g_mxr.nold == MX_POOL) nvn_gpu_buf_release(mx_old_pop(), NULL, NULL);
+            g_mxr.old[g_mxr.nold].b = g_mxr.chunk; g_mxr.old[g_mxr.nold++].fence = rp_sub_fence();
+        }
+        g_mxr.chunk = NULL;
+    }
+    uint32_t done = 0;
+    while (done < g_mxr.nold && rp_fence_done(g_mxr.old[done].fence)) done++;
+    if (done && size == MX_CHUNK) { g_mxr.chunk = mx_old_pop(); done--; }
+    for (; done > MX_SPARE; done--) nvn_gpu_buf_release(mx_old_pop(), NULL, NULL);
+    if (!g_mxr.chunk) *rc = nvn_gpu_buf_create(size, NVN_GPU_MEM_SHARED, NULL, &g_mxr.chunk, err);
+    g_mxr.used = 0; g_mxr.size = size;
+    return nvn_gpu_ok(*rc) && g_mxr.chunk && nvn_gpu_buf_cpu(g_mxr.chunk);
+}
 // 切一片交换缓冲。
 static int mx_alloc(uint64_t bytes, const void *rec) {
     uint64_t al = caps_cached()->min_ssbo_align; if (al < 64) al = 64;
     uint64_t off = (g_mxr.used + al - 1) / al * al;
     if (!g_mxr.chunk || off + bytes > g_mxr.size) {
-        if (g_mxr.chunk) nvn_gpu_buf_release(g_mxr.chunk, NULL, NULL);
-        g_mxr.chunk = NULL; g_mxr.used = off = 0; g_mxr.size = bytes > MX_CHUNK ? bytes : MX_CHUNK;
-        nvn_gpu_err err = {0};
-        nvn_gpu_rc rc = nvn_gpu_buf_create(g_mxr.size, NVN_GPU_MEM_SHARED, NULL, &g_mxr.chunk, &err);
-        if (!nvn_gpu_ok(rc) || !g_mxr.chunk || !nvn_gpu_buf_cpu(g_mxr.chunk)) { arena_fail_detail(rc, &err, g_mxr.size); skip("mesh_exchange_alloc_failed", rec); return 0; }
+        off = 0;
+        nvn_gpu_err err = {0}; nvn_gpu_rc rc = {0};
+        if (!mx_chunk_next(bytes > MX_CHUNK ? bytes : MX_CHUNK, &err, &rc)) { arena_fail_detail(rc, &err, g_mxr.size); skip("mesh_exchange_alloc_failed", rec); return 0; }
     }
     g_mx.xo.buf = g_mxr.chunk; g_mx.xo.off = off; g_mx.xo.cpu = nvn_gpu_buf_cpu(g_mxr.chunk) + off; g_mx.bytes = bytes;
     g_mxr.used = off + bytes; g_mxr.bytes += bytes;
@@ -307,3 +332,7 @@ static void mesh_draw(nvn_gpu_cmd c, const p_draw *dr, const void *rec) {
     }
 }
 void rp_mesh_enable(void) { g_mesh_draw = mesh_draw; }
+#ifdef S2A_GPU_LAND_TEST
+nvn_gpu_buf rp_test_mesh_alloc(uint64_t bytes) { return mx_alloc(bytes, NULL) ? g_mx.xo.buf : NULL; }
+uint32_t rp_test_mesh_old(void) { return g_mxr.nold; }
+#endif

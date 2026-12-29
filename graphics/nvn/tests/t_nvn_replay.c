@@ -11411,6 +11411,29 @@ static void gm_test_producers(void) {
     }
     g_caps_extra = extra; g_caps_min_texel = texel; g_pg_tracked = 1;
 }
+// 网格绘制的交换缓冲（rp_mesh.inc）：换下来的整块等 GPU 做完那次提交才能再用；没做完就新建，闲着的不多留
+static void t_mesh_pool(void) {
+    extern nvn_gpu_buf rp_test_mesh_alloc(uint64_t bytes);
+    extern uint32_t rp_test_mesh_old(void);
+    const uint64_t all = 16ull << 20;
+    pass_fresh(); rp_draw_reset(); g_buf_cpu_auto = 1;
+    nvn_be_sub_begin();
+    const nvn_gpu_buf a = rp_test_mesh_alloc(all);
+    CHECK(a && rp_test_mesh_alloc(all) != a && rp_test_mesh_old() == 1);   // 同一次提交里
+    nvn_be_sub_commit(); nvn_be_sub_begin();
+    const nvn_gpu_buf c = rp_test_mesh_alloc(all);
+    CHECK(c && c != a && rp_test_mesh_old() == 2);   // 交了还没做完
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(rp_test_mesh_alloc(all) == a && rp_test_mesh_old() == 2);   // 做完了：先换下来的先用；c 属于这一次提交
+    CHECK(rp_test_mesh_alloc(all) != c);
+    for (int i = 0; i < 40; i++) CHECK(rp_test_mesh_alloc(all));
+    CHECK(rp_test_mesh_old() == 32);   // 记满就让后端放
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); nvn_be_sub_begin();
+    CHECK(rp_test_mesh_alloc(all) && rp_test_mesh_old() == 9);   // 闲着的留 8 块，另 1 块是刚换下来的
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    rp_draw_reset();
+    CHECK(rp_test_mesh_old() == 0);
+}
 static void t_gmem_pending(void) {
     extern uint64_t rp_cpu_write_gen;
     static _Alignas(4096) uint8_t other[2 * PG];
@@ -19144,6 +19167,7 @@ int main(int argc, char **argv) {
     CASE(t_stencil_sample_mode);
 #ifdef S2A_GPU_LAND_TEST
     CASE(t_gmem_pending);
+    CASE(t_mesh_pool);
     CASE(t_gmem_ownership);
     CASE(t_gpu_land_concurrent);
     CASE(t_gpu_land_destroy);
