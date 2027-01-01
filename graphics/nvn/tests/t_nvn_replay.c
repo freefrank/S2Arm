@@ -167,6 +167,8 @@ static int g_flag_park_byres = 1;   // 用例设：开关 nvk_park_byres（通�
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
 static int g_flag_mesh_async = -1;   // 用例设：开关 nvk_mesh_async（-1 = 缺省）
+static int g_mesh_down_dflt = -1;   // 代码里 nvk_mesh_slice_down 的缺省（替身被问到时记下）
+static int g_flag_mesh_down = -1;   // 用例设：开关 nvk_mesh_slice_down（-1 = 缺省）
 static int g_flag_report_ts_no_flush = -1;   // 用例设：开关 nvk_report_ts_no_flush（-1 = 缺省，同代码缺省：开）
 static int g_flag_clear_skip_zero = -1;   // 用例设：开关 nvk_clear_skip_zero（-1 = 缺省，同代码缺省：开）
 static int g_test_occ = -1;
@@ -225,6 +227,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return g_cbuf_gwp_flag ? 1 : e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_ts_true")) return g_flag_ts_true < 0 ? dflt : g_flag_ts_true;
     if (!strcmp(name, "nvk_mesh_async")) return g_flag_mesh_async < 0 ? dflt : g_flag_mesh_async;
+    if (!strcmp(name, "nvk_mesh_slice_down")) { g_mesh_down_dflt = dflt; return g_flag_mesh_down < 0 ? dflt : g_flag_mesh_down; }
     if (!strcmp(name, "nvk_report_ts_no_flush")) return g_flag_report_ts_no_flush < 0 ? dflt : g_flag_report_ts_no_flush;
     if (!strcmp(name, "nvk_clear_skip_zero")) return g_flag_clear_skip_zero < 0 ? dflt : g_flag_clear_skip_zero;
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
@@ -11413,26 +11416,118 @@ static void gm_test_producers(void) {
 }
 // 网格绘制的交换缓冲（rp_mesh.inc）：换下来的整块等 GPU 做完那次提交才能再用；没做完就新建，闲着的不多留
 static void t_mesh_pool(void) {
-    extern nvn_gpu_buf rp_test_mesh_alloc(uint64_t bytes);
+    extern nvn_gpu_buf rp_test_mesh_alloc(uint64_t bytes, uint64_t *off);
     extern uint32_t rp_test_mesh_old(void);
     const uint64_t all = 16ull << 20;
     pass_fresh(); rp_draw_reset(); g_buf_cpu_auto = 1;
     nvn_be_sub_begin();
-    const nvn_gpu_buf a = rp_test_mesh_alloc(all);
-    CHECK(a && rp_test_mesh_alloc(all) != a && rp_test_mesh_old() == 1);   // 同一次提交里
+    const nvn_gpu_buf a = rp_test_mesh_alloc(all, NULL);
+    CHECK(a && rp_test_mesh_alloc(all, NULL) != a && rp_test_mesh_old() == 1);   // 同一次提交里
     nvn_be_sub_commit(); nvn_be_sub_begin();
-    const nvn_gpu_buf c = rp_test_mesh_alloc(all);
+    const nvn_gpu_buf c = rp_test_mesh_alloc(all, NULL);
     CHECK(c && c != a && rp_test_mesh_old() == 2);   // 交了还没做完
     fake_complete(NVN_GPU_DONE_OK);
-    CHECK(rp_test_mesh_alloc(all) == a && rp_test_mesh_old() == 2);   // 做完了：先换下来的先用；c 属于这一次提交
-    CHECK(rp_test_mesh_alloc(all) != c);
-    for (int i = 0; i < 40; i++) CHECK(rp_test_mesh_alloc(all));
+    CHECK(rp_test_mesh_alloc(all, NULL) == a && rp_test_mesh_old() == 2);   // 做完了：先换下来的先用；c 属于这一次提交
+    CHECK(rp_test_mesh_alloc(all, NULL) != c);
+    for (int i = 0; i < 40; i++) CHECK(rp_test_mesh_alloc(all, NULL));
     CHECK(rp_test_mesh_old() == 32);   // 记满就让后端放
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); nvn_be_sub_begin();
-    CHECK(rp_test_mesh_alloc(all) && rp_test_mesh_old() == 9);   // 闲着的留 8 块，另 1 块是刚换下来的
+    CHECK(rp_test_mesh_alloc(all, NULL) && rp_test_mesh_old() == 9);   // 闲着的留 8 块，另 1 块是刚换下来的
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     rp_draw_reset();
     CHECK(rp_test_mesh_old() == 0);
+}
+// 网格交换缓冲从整块里切的方向（rp_mesh.inc mx_alloc，开关 nvk_mesh_slice_down，换块时读）。期望按构造手写的模型算：
+//   下切：每片落在上一片之下、按对齐取整、不越块头；上切（旧行为）：每片接在上一片之后。两档都和模型逐片对，下切另按性质查一遍
+struct ms_ref { uint64_t used, size; int down; uint32_t chunks; };
+static void ms_ref_alloc(struct ms_ref *m, uint64_t bytes, uint64_t al, uint64_t *off) {
+    const uint64_t chunk = 16ull << 20;
+    if (!m->size || (m->down ? m->size - m->used < bytes : (m->used + al - 1) / al * al + bytes > m->size)) { m->size = bytes > chunk ? bytes : chunk; m->used = 0; m->chunks++; }
+    if (m->down) { *off = (m->size - m->used - bytes) / al * al; m->used = m->size - *off; }
+    else { *off = (m->used + al - 1) / al * al; m->used = *off + bytes; }
+}
+static void ms_run(int flag, uint32_t min_ssbo, const uint64_t *sz, int n) {
+    extern nvn_gpu_buf rp_test_mesh_alloc(uint64_t bytes, uint64_t *off);
+    const uint64_t chunk = 16ull << 20, al = min_ssbo < 64 ? 64 : min_ssbo;
+    const int down = flag != 0;
+    g_caps_min_ssbo = min_ssbo; g_flag_mesh_down = flag; rp_draw_reset(); g_arena_used = 0;
+    pass_fresh(); g_buf_cpu_auto = 1;
+    nvn_be_sub_begin();
+    struct ms_ref m = {.down = down};
+    nvn_gpu_buf prev = NULL; uint64_t po = 0, ps = 0, size = 0; uint32_t swaps = 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t off = ~0ull, want = 0;
+        const nvn_gpu_buf b = rp_test_mesh_alloc(sz[i], &off);
+        const uint32_t before = m.chunks;
+        ms_ref_alloc(&m, sz[i], al, &want);
+        const int swapped = m.chunks != before, fresh = swapped;
+        // 块换没换看缓冲对象变没变；超长的块用完即放，新块的地址可能和它相同，那种情况只信模型
+        const int buf_changed = b != prev || (prev && size != chunk);
+        if (fresh) { swaps++; size = sz[i] > chunk ? sz[i] : chunk; }
+        CHECK(b != NULL);
+        const int slice_matches_model = off == want && buf_changed == swapped;
+        CHECK(slice_matches_model);
+        const int slice_aligned = off % al == 0;
+        CHECK(slice_aligned);
+        const int slice_inside_chunk = off + sz[i] <= size;
+        CHECK(slice_inside_chunk);
+        if (!fresh && down) {
+            const int slice_decreasing = off + sz[i] <= po;   // 整片落在上一片之下：不重叠，也不往高处走
+            CHECK(slice_decreasing);
+        }
+        if (!fresh && !down) {
+            const int slice_ascending = off >= po + ps;   // 旧行为：整片接在上一片之后
+            CHECK(slice_ascending);
+        }
+        if (fresh && down) {
+            const int slice_starts_high = off + sz[i] + al > size;   // 新块从高端起切：块尾到这片之间不留多于一个对齐的空
+            CHECK(slice_starts_high);
+        }
+        if (fresh && !down) {
+            const int slice_starts_low = off == 0;
+            CHECK(slice_starts_low);
+        }
+        prev = b; po = off; ps = sz[i];
+    }
+    CHECK(swaps >= 2 && swaps == m.chunks);   // 序列够长，至少换过块
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    rp_draw_reset(); g_caps_min_ssbo = 0; g_flag_mesh_down = -1; g_arena_used = 0;
+}
+static void t_mesh_slice(void) {
+    extern nvn_gpu_buf rp_test_mesh_alloc(uint64_t bytes, uint64_t *off);
+    const uint64_t MB = 1ull << 20;
+    // 参差的大小（含不是对齐倍数的、刚好占满半块的、超过一块的），固定种子
+    uint64_t sz[48]; uint64_t x = 0x9e3779b97f4a7c15ull; int n = 0;
+    for (; n < 40; n++) { x = x * 6364136223846793005ull + 1442695040888963407ull; sz[n] = 1 + (x >> 33) % (3 * MB); }
+    sz[n++] = 8 * MB; sz[n++] = 8 * MB; sz[n++] = 100;   // 刚好两片占满一块，再来一片要换块
+    sz[n++] = 20 * MB; sz[n++] = 7;                      // 超过一块：单独一块，块长 = 这片长
+    for (int flag = 0; flag <= 1; flag++)
+        for (int k = 0; k < 2; k++) ms_run(flag, k ? 256 : 0, sz, n);
+    // 刚好占满：下切时两个半块片落在 8 MiB 和 0，第三片换块；上切时是 0 和 8 MiB
+    {
+        uint64_t o[3]; nvn_gpu_buf b[3];
+        for (int flag = 1; flag >= 0; flag--) {
+            g_flag_mesh_down = flag; rp_draw_reset(); pass_fresh(); g_buf_cpu_auto = 1; nvn_be_sub_begin();
+            b[0] = rp_test_mesh_alloc(8 * MB, &o[0]); b[1] = rp_test_mesh_alloc(8 * MB, &o[1]); b[2] = rp_test_mesh_alloc(64, &o[2]);
+            const int flush_fill_same_chunk = b[0] && b[1] == b[0] && b[2] != b[0];
+            CHECK(flush_fill_same_chunk);
+            const int flush_fill_offsets = flag ? o[0] == 8 * MB && o[1] == 0 : o[0] == 0 && o[1] == 8 * MB;
+            CHECK(flush_fill_offsets);
+            const int new_chunk_offset = flag ? o[2] == 16 * MB - 64 : o[2] == 0;
+            CHECK(new_chunk_offset);
+            nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        }
+    }
+    // 缺省：代码里 nvk_mesh_slice_down 缺省 1（下切）。-1 = 不覆盖，取代码给的缺省
+    g_flag_mesh_down = -1; g_mesh_down_dflt = -1; rp_draw_reset(); pass_fresh(); g_buf_cpu_auto = 1; nvn_be_sub_begin();
+    {
+        uint64_t o = 0;
+        CHECK(rp_test_mesh_alloc(4096, &o));
+        const int default_is_down = g_mesh_down_dflt == 1 && o == 16 * MB - 4096;
+        CHECK(default_is_down);
+    }
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    rp_draw_reset(); g_flag_mesh_down = -1;
 }
 static void t_gmem_pending(void) {
     extern uint64_t rp_cpu_write_gen;
@@ -18877,6 +18972,9 @@ int main(int argc, char **argv) {
         printf("compute image pool: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--pool-scope")) { CASE(t_pool_scope_probe); printf("pool scope: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#ifdef S2A_GPU_LAND_TEST
+    if (argc == 2 && !strcmp(argv[1], "--mesh-slice")) { t_mesh_slice(); printf("mesh slice: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }   // 变异负对照只跑这一例（mesh_slice_mutation_test.py）
+#endif
     if (argc == 2 && !strcmp(argv[1], "--park-byres")) { t_park_byres(); printf("park byres: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }   // 变异负对照只跑这一例（park_byres_mutation_test.py）
     if (argc == 2 && !strcmp(argv[1], "--alias-pool-index")) {
         t_alias_pool_index();
@@ -19168,6 +19266,7 @@ int main(int argc, char **argv) {
 #ifdef S2A_GPU_LAND_TEST
     CASE(t_gmem_pending);
     CASE(t_mesh_pool);
+    CASE(t_mesh_slice);
     CASE(t_gmem_ownership);
     CASE(t_gpu_land_concurrent);
     CASE(t_gpu_land_destroy);

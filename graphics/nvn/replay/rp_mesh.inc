@@ -11,7 +11,7 @@ enum { MX_POOL = 32, MX_SPARE = 8 };   // 等 GPU 用完再用的块最多记多
 struct mx_pair { uint32_t at, back, mesh, task, mesh0, task0; uint64_t t0; };   // at：读回区的第几格；mesh / task：这一窗（MX_WINDOW_NS）见过的最大组数，mesh0 / task0：上一窗的
 static struct {
     nvn_gpu_pipe sched, expand; int bad;
-    nvn_gpu_buf chunk; uint64_t used, size;   // 交换缓冲从整块里切；用满就换一块
+    nvn_gpu_buf chunk; uint64_t used, size; int down;   // 交换缓冲从整块里切；用满就换一块
     struct { nvn_gpu_buf b; uint64_t fence; } old[MX_POOL]; uint32_t nold;   // 换下来的块，先换的在前：GPU 做完 fence 就能再用
     nvn_gpu_buf back; uint32_t npair; nvn_hmap pairs;
     uint64_t draws, bytes, cut, trunc, guard, wait;
@@ -155,20 +155,20 @@ static int mx_chunk_next(uint64_t size, nvn_gpu_err *err, nvn_gpu_rc *rc) {
     if (done && size == MX_CHUNK) { g_mxr.chunk = mx_old_pop(); done--; }
     for (; done > MX_SPARE; done--) nvn_gpu_buf_release(mx_old_pop(), NULL, NULL);
     if (!g_mxr.chunk) *rc = nvn_gpu_buf_create(size, NVN_GPU_MEM_SHARED, NULL, &g_mxr.chunk, err);
-    g_mxr.used = 0; g_mxr.size = size;
+    g_mxr.used = 0; g_mxr.size = size; g_mxr.down = nvn_plat_flag("nvk_mesh_slice_down", 1) != 0;
     return nvn_gpu_ok(*rc) && g_mxr.chunk && nvn_gpu_buf_cpu(g_mxr.chunk);
 }
-// 切一片交换缓冲。
+// 切一片交换缓冲。从高地址往低地址切（nvk_mesh_slice_down，缺省 1，换块时读）：vkCmdBindIndexBuffer 不带长度，驱动只能当索引一直读到缓冲末尾。
+// 往高处切时，后面每一片都落在前面各笔的索引范围里，会按地址判断依赖的驱动也只好让计算等前面的绘制。used 是已经用掉的字节数。
 static int mx_alloc(uint64_t bytes, const void *rec) {
     uint64_t al = caps_cached()->min_ssbo_align; if (al < 64) al = 64;
-    uint64_t off = (g_mxr.used + al - 1) / al * al;
-    if (!g_mxr.chunk || off + bytes > g_mxr.size) {
-        off = 0;
+    if (!g_mxr.chunk || (g_mxr.down ? g_mxr.size - g_mxr.used < bytes : (g_mxr.used + al - 1) / al * al + bytes > g_mxr.size)) {
         nvn_gpu_err err = {0}; nvn_gpu_rc rc = {0};
         if (!mx_chunk_next(bytes > MX_CHUNK ? bytes : MX_CHUNK, &err, &rc)) { arena_fail_detail(rc, &err, g_mxr.size); skip("mesh_exchange_alloc_failed", rec); return 0; }
     }
+    const uint64_t off = g_mxr.down ? (g_mxr.size - g_mxr.used - bytes) / al * al : (g_mxr.used + al - 1) / al * al;
     g_mx.xo.buf = g_mxr.chunk; g_mx.xo.off = off; g_mx.xo.cpu = nvn_gpu_buf_cpu(g_mxr.chunk) + off; g_mx.bytes = bytes;
-    g_mxr.used = off + bytes; g_mxr.bytes += bytes;
+    g_mxr.used = g_mxr.down ? g_mxr.size - off : off + bytes; g_mxr.bytes += bytes;
     return 1;
 }
 // 上几次这一对程序的组数（GPU 写回的抬头）。读到的可能是几帧前的，只当容量的提示。
@@ -333,6 +333,6 @@ static void mesh_draw(nvn_gpu_cmd c, const p_draw *dr, const void *rec) {
 }
 void rp_mesh_enable(void) { g_mesh_draw = mesh_draw; }
 #ifdef S2A_GPU_LAND_TEST
-nvn_gpu_buf rp_test_mesh_alloc(uint64_t bytes) { return mx_alloc(bytes, NULL) ? g_mx.xo.buf : NULL; }
+nvn_gpu_buf rp_test_mesh_alloc(uint64_t bytes, uint64_t *off) { if (!mx_alloc(bytes, NULL)) return NULL; if (off) *off = g_mx.xo.off; return g_mx.xo.buf; }   // off：这一片在块里的偏移
 uint32_t rp_test_mesh_old(void) { return g_mxr.nold; }
 #endif
