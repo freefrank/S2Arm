@@ -72,7 +72,7 @@ static int mx_job_state(const nvn_gpu_shader cs, const nvn_gpu_pipe_desc *pd) {
     struct mx_job *j = nvn_hm_get(&g_mxw.jobs, &key);
     if (j) return __atomic_load_n(&j->state, __ATOMIC_ACQUIRE);
     while (g_mxw.nth < MX_WORKERS && !pthread_create(&g_mxw.th[g_mxw.nth], NULL, mx_worker, NULL)) {
-#if defined(__ANDROID__) || defined(__linux__)
+#if defined(__linux__)
         pthread_setname_np(g_mxw.th[g_mxw.nth], "nvk-mesh-pipe");
 #endif
         g_mxw.nth++;
